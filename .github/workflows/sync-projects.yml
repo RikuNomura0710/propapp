@@ -1,0 +1,97 @@
+name: Sync Tasks to GitHub Projects
+
+on:
+  push:
+    paths:
+      - 'PROJECT_TASKS.md'
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      project: write
+      
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v3
+        
+      - name: Parse and Sync Tasks
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const content = fs.readFileSync('PROJECT_TASKS.md', 'utf8');
+            
+            // タスクを抽出する正規表現
+            const taskRegex = /- \[([ x])\] (.+)/g;
+            let match;
+            const tasks = [];
+            
+            let currentSection = 'TODO';
+            const lines = content.split('\n');
+            
+            for (const line of lines) {
+              if (line.includes('## 📋 TODO')) {
+                currentSection = 'TODO';
+              } else if (line.includes('## 🚧 IN PROGRESS')) {
+                currentSection = 'IN PROGRESS';
+              } else if (line.includes('## ✅ DONE')) {
+                currentSection = 'DONE';
+              }
+              
+              const taskMatch = line.match(/- \[([ x])\] (.+)/);
+              if (taskMatch) {
+                tasks.push({
+                  title: taskMatch[2],
+                  completed: taskMatch[1] === 'x',
+                  status: currentSection
+                });
+              }
+            }
+            
+            // GitHub Projectsと同期
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            
+            // 既存のissueを取得
+            const issues = await github.rest.issues.listForRepo({
+              owner,
+              repo,
+              labels: 'project-task',
+              state: 'all'
+            });
+            
+            // 新しいタスクをissueとして作成
+            for (const task of tasks) {
+              const existingIssue = issues.data.find(issue => 
+                issue.title === task.title
+              );
+              
+              if (!existingIssue) {
+                // 新しいissueを作成
+                await github.rest.issues.create({
+                  owner,
+                  repo,
+                  title: task.title,
+                  labels: ['project-task', task.status.toLowerCase().replace(' ', '-')],
+                  state: task.completed ? 'closed' : 'open'
+                });
+              } else {
+                // 既存のissueを更新
+                await github.rest.issues.update({
+                  owner,
+                  repo,
+                  issue_number: existingIssue.number,
+                  state: task.completed ? 'closed' : 'open',
+                  labels: ['project-task', task.status.toLowerCase().replace(' ', '-')]
+                });
+              }
+            }
+            
+            console.log(`同期完了: ${tasks.length} タスク`);
