@@ -1,97 +1,264 @@
-name: Sync Tasks to GitHub Projects
+name: Sync GitHub Projects with Markdown
 
 on:
+  # MDファイル更新時にProjectsへ反映
   push:
     paths:
       - 'PROJECT_TASKS.md'
     branches:
       - main
       - master
+  
+  # Projects更新時にMDファイルへ反映（定期実行）
+  schedule:
+    - cron: '*/15 * * * *'  # 15分ごとに実行
+  
+  # 手動実行
   workflow_dispatch:
 
 jobs:
-  sync:
+  sync-to-projects:
+    name: Sync Markdown to GitHub Projects
     runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     permissions:
       contents: read
       issues: write
-      project: write
+      pull-requests: write
       
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
         
-      - name: Parse and Sync Tasks
+      - name: Parse Tasks and Sync to Projects
         uses: actions/github-script@v7
         with:
           script: |
             const fs = require('fs');
             const content = fs.readFileSync('PROJECT_TASKS.md', 'utf8');
             
-            // タスクを抽出する正規表現
-            const taskRegex = /- \[([ x])\] (.+)/g;
-            let match;
-            const tasks = [];
-            
-            let currentSection = 'TODO';
-            const lines = content.split('\n');
-            
-            for (const line of lines) {
-              if (line.includes('## 📋 TODO')) {
-                currentSection = 'TODO';
-              } else if (line.includes('## 🚧 IN PROGRESS')) {
-                currentSection = 'IN PROGRESS';
-              } else if (line.includes('## ✅ DONE')) {
-                currentSection = 'DONE';
+            // タスクパーサー
+            function parseTasks(content) {
+              const tasks = [];
+              let currentSection = '';
+              let currentTask = null;
+              
+              const lines = content.split('\n');
+              for (let i = 0; i < lines.length; i++) {
+                const line = lines[i];
+                
+                // セクション検出
+                if (line.includes('## 📋 TODO')) {
+                  currentSection = 'TODO';
+                } else if (line.includes('## 🚧 IN PROGRESS')) {
+                  currentSection = 'In Progress';
+                } else if (line.includes('## ✅ DONE')) {
+                  currentSection = 'Done';
+                }
+                
+                // タスクヘッダー検出（### で始まる行）
+                if (line.startsWith('### ')) {
+                  if (currentTask) {
+                    tasks.push(currentTask);
+                  }
+                  currentTask = {
+                    title: line.replace('### ', '').trim(),
+                    status: currentSection,
+                    body: '',
+                    checked: false
+                  };
+                }
+                
+                // チェックボックス検出
+                else if (currentTask && line.match(/^\s*- \[([ x])\]/)) {
+                  currentTask.checked = line.includes('[x]');
+                  const taskLine = line.replace(/^\s*- \[([ x])\] /, '');
+                  if (!currentTask.body) {
+                    currentTask.body = taskLine;
+                  } else {
+                    currentTask.body += '\n' + line;
+                  }
+                }
+                
+                // タスクの詳細情報
+                else if (currentTask && line.trim() && !line.startsWith('#') && !line.startsWith('---')) {
+                  currentTask.body += '\n' + line;
+                }
               }
               
-              const taskMatch = line.match(/- \[([ x])\] (.+)/);
-              if (taskMatch) {
-                tasks.push({
-                  title: taskMatch[2],
-                  completed: taskMatch[1] === 'x',
-                  status: currentSection
-                });
+              if (currentTask) {
+                tasks.push(currentTask);
               }
+              
+              return tasks;
             }
             
-            // GitHub Projectsと同期
-            const owner = context.repo.owner;
-            const repo = context.repo.repo;
+            const tasks = parseTasks(content);
             
             // 既存のissueを取得
-            const issues = await github.rest.issues.listForRepo({
-              owner,
-              repo,
+            const { data: issues } = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
               labels: 'project-task',
-              state: 'all'
+              state: 'all',
+              per_page: 100
             });
             
-            // 新しいタスクをissueとして作成
+            // タスクをIssueと同期
             for (const task of tasks) {
-              const existingIssue = issues.data.find(issue => 
-                issue.title === task.title
+              const existingIssue = issues.find(issue => 
+                issue.title === task.title || 
+                issue.title.includes(task.title.split(':')[0])
               );
               
+              const labels = ['project-task'];
+              if (task.status === 'TODO') labels.push('todo');
+              if (task.status === 'In Progress') labels.push('in-progress');
+              if (task.status === 'Done') labels.push('done');
+              
               if (!existingIssue) {
-                // 新しいissueを作成
+                // 新規Issue作成
                 await github.rest.issues.create({
-                  owner,
-                  repo,
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
                   title: task.title,
-                  labels: ['project-task', task.status.toLowerCase().replace(' ', '-')],
-                  state: task.completed ? 'closed' : 'open'
+                  body: task.body.trim(),
+                  labels: labels,
+                  state: task.checked || task.status === 'Done' ? 'closed' : 'open'
                 });
+                console.log(`Created issue: ${task.title}`);
               } else {
-                // 既存のissueを更新
+                // 既存Issue更新
                 await github.rest.issues.update({
-                  owner,
-                  repo,
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
                   issue_number: existingIssue.number,
-                  state: task.completed ? 'closed' : 'open',
-                  labels: ['project-task', task.status.toLowerCase().replace(' ', '-')]
+                  state: task.checked || task.status === 'Done' ? 'closed' : 'open',
+                  labels: labels
                 });
+                console.log(`Updated issue #${existingIssue.number}: ${task.title}`);
               }
             }
             
-            console.log(`同期完了: ${tasks.length} タスク`);
+            console.log(`✅ 同期完了: ${tasks.length} タスク`);
+  
+  sync-from-projects:
+    name: Sync GitHub Projects to Markdown
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: write
+      issues: read
+      pull-requests: read
+      
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          
+      - name: Pull Issues and Update Markdown
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            
+            // Issueを取得
+            const { data: issues } = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              labels: 'project-task',
+              state: 'all',
+              per_page: 100
+            });
+            
+            // ステータス別に分類
+            const todoTasks = [];
+            const inProgressTasks = [];
+            const doneTasks = [];
+            
+            for (const issue of issues) {
+              const task = {
+                title: issue.title,
+                body: issue.body || '',
+                number: issue.number,
+                state: issue.state,
+                labels: issue.labels.map(l => l.name)
+              };
+              
+              if (issue.state === 'closed' || task.labels.includes('done')) {
+                doneTasks.push(task);
+              } else if (task.labels.includes('in-progress')) {
+                inProgressTasks.push(task);
+              } else {
+                todoTasks.push(task);
+              }
+            }
+            
+            // Markdownファイルを生成
+            function formatTask(task) {
+              const checkbox = task.state === 'closed' ? '[x]' : '[ ]';
+              let output = `### ${task.title}\n`;
+              output += `- ${checkbox} Issue #${task.number}\n`;
+              if (task.body) {
+                output += task.body.split('\n').map(line => line ? `  ${line}` : '').join('\n');
+              }
+              return output;
+            }
+            
+            let markdown = `# Project Tasks
+
+このファイルに記載したタスクは自動的にGitHub Projectsと双方向同期されます。
+- ローカルの変更 → GitHub Projects
+- GitHub Projectsの変更 → このファイル
+
+## 📋 TODO
+
+`;
+            todoTasks.forEach(task => {
+              markdown += formatTask(task) + '\n\n';
+            });
+            
+            markdown += `## 🚧 IN PROGRESS
+
+`;
+            inProgressTasks.forEach(task => {
+              markdown += formatTask(task) + '\n\n';
+            });
+            
+            markdown += `## ✅ DONE
+
+`;
+            doneTasks.slice(0, 10).forEach(task => {  // 最新10件のみ表示
+              markdown += formatTask(task) + '\n\n';
+            });
+            
+            markdown += `---
+
+## 使い方
+
+1. **タスクの追加**: \`TASK_TEMPLATE.md\`を参考に新しいタスクを追加
+2. **進捗管理**: タスクをセクション間で移動して状態を管理
+3. **同期**:
+   - 手動: \`npm run sync-projects\` または \`yarn sync-projects\`
+   - 自動: ファイル保存時に自動同期（GitHub Actions経由）
+4. **GitHub Projects連携**: 
+   - このファイルの変更が自動的にProjectsに反映
+   - Projectsでの変更も定期的にこのファイルに反映`;
+            
+            // ファイルを更新
+            fs.writeFileSync('PROJECT_TASKS.md', markdown);
+            console.log(`✅ GitHub ProjectsからMarkdownへの同期完了`);
+            
+      - name: Commit and Push Changes
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          
+          if git diff --quiet; then
+            echo "No changes to commit"
+          else
+            git add PROJECT_TASKS.md
+            git commit -m "🔄 Sync GitHub Projects to Markdown [skip ci]"
+            git push
+          fi
